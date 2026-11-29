@@ -1,0 +1,17 @@
+platform,tool,findings,server_side,other,share_server_side
+lovable,combined,856,254,602,0.2967
+lovable,codeql,236,120,116,0.5085
+lovable,codeql_default,193,118,75,0.6114
+lovable,gitlab,627,137,490,0.2185
+replit,combined,3856,2083,1773,0.5402
+replit,codeql,1590,895,695,0.5629
+replit,codeql_default,1104,560,544,0.5072
+replit,gitlab,2307,1216,1091,0.5271
+boltnew,combined,1683,674,1009,0.4005
+boltnew,codeql,692,422,270,0.6098
+boltnew,codeql_default,562,353,209,0.6281
+boltnew,gitlab,1008,261,747,0.2589
+all,combined,6395,3011,3384,0.4708
+all,codeql,2518,1437,1081,0.5707
+all,codeql_default,1859,1031,828,0.5546
+all,gitlab,3942,1614,2328,0.4094

@@ -84,6 +84,24 @@ class Tables(unittest.TestCase):
         self.assertIn("median=0.5500", tex)
         self.assertNotIn("rank", tex)
 
+    def test_rq2_density_breakdown(self):
+        repos = [{"platform": p, "rank": str(k), "kloc": str(k)} for p in tables.PLATFORMS for k in (1, 2)]
+        brows = []
+        for p in tables.PLATFORMS:
+            for k in (1, 2):
+                for dim, levels in (("severity", tables.SEVERITIES), ("category", [*config.OWASP_2025, config.OWASP_UNMAPPED])):
+                    for lv in levels:
+                        n = {"High": 2, "A05:2025": k}.get(lv, 0)
+                        brows.append({"platform": p, "rank": str(k), "tool": "combined", "dimension": dim,
+                                      "level": lv, "findings": str(n)})
+        tex = tables.rq2_density_breakdown(brows, repos)
+        # High: 2/1 and 2/2 -> median 1.5 [1.25--1.75], pooled 4/3 = 1.33
+        self.assertIn("High & 1.50 [1.25--1.75] & 1.33", tex)
+        # A05: 1/1 and 2/2 -> 1.00 everywhere, pooled 3/3
+        self.assertIn("A05 & 1.00 [1.00--1.00] & 1.00", tex)
+        self.assertNotIn("Critical &", tex)
+        self.assertNotIn("A01 &", tex)
+
 
 if __name__ == "__main__":
     unittest.main()

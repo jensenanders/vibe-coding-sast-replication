@@ -12,7 +12,7 @@ Lovable, Replit and Bolt.new, together with the results aggregated per platform.
 | `docs/Reposertory-Selection.md` | The selection protocol: search queries, inclusion and exclusion rules, seed rule (in Danish) |
 | `docs/validering_instruktion.md` | Instruction for the manual validation of the screening (in Danish) |
 | `docs/review_instruktion.md` | Instruction for the manual TP/FP review of findings (in Danish) |
-| `results/` | Results aggregated per platform and tool (six CSV files) |
+| `results/` | Results aggregated per platform and tool (ten CSV files) |
 
 ## What is not included, and why
 
@@ -25,13 +25,13 @@ Consequences:
 
 - The pipeline can be rerun, but a new run will not yield the same sample: GitHub's
   search index changes over time, and the seed is derived from the freeze date.
-- The tables in the paper cannot be regenerated from `results/` alone. The `tables`
+- The tables in the thesis cannot be regenerated from `results/` alone. The `tables`
   step computes medians, quartiles and the box plot from per-repository values, which
   are not published. The files in `results/` document the aggregated numbers.
 
 ## Results (`results/`)
 
-All files have one row per platform and tool (or matching rule). `combined` is CodeQL
+All files have one row per platform and tool (or matching rule, severity level or OWASP category); some files also have a row `all` for the three platforms pooled. `combined` is CodeQL
 and GitLab SAST deduplicated with the main matching rule (C). `codeql` is the
 `security-extended` suite; `codeql_default` is the subset found by the default
 code-scanning suite. Freeze date of the sampling frame: 2026-10-31; 50 repositories per
@@ -44,9 +44,13 @@ platform.
 | `rq2_density.csv` | KLOC, findings, and findings per KLOC per repository (median, quartiles, mean, repositories without findings) |
 | `rq2_density_n25.csv` | The same as `rq2_density.csv` for the nested sample of the first 25 included repositories per platform (sensitivity analysis) |
 | `jaccard.csv` | Agreement between CodeQL and GitLab SAST for the matching rules A, C (main) and E. Repositories without findings from either tool have no per-repository Jaccard coefficient, hence 47 repositories for Bolt.new |
+| `rq2_density_breakdown.csv` | Findings per KLOC per severity level and per OWASP Top 10:2025 category: number of findings, pooled density (all findings at the level divided by all KLOC of the platform), median and quartiles over the repositories (a repository without findings at the level counts as zero), and repositories with at least one finding at the level |
+| `type_overlap.csv` | For CodeQL and GitLab SAST: how many of the tool's findings have a CWE, or a CWE or OWASP category, that the other tool also reports on the same platform (an upper bound, since it is computed at platform level) |
+| `codeql_flow_kinds.csv` | CodeQL findings by the query's kind (`path-problem`, a source-to-sink data-flow query, or `problem`) and by whether the result has a data-flow path (`codeFlows`) |
+| `location_share.csv` | Findings in server-side files according to the screening's path-based backend rule (`screen.backend_files`), and their share; an estimate |
 | `review_precision.csv` | Manual review of a stratified random sample of 20 findings per platform and tool: TP, FP, unclear (`uklar`), precision TP/(TP+FP) with a Wilson 95 % interval |
 
-Shares are rounded to four decimals in the CSV files. The tables in the paper are
+Shares are rounded to four decimals in the CSV files. The tables in the thesis are
 computed from the counts and rounded once.
 
 ## Requirements

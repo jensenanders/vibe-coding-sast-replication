@@ -129,3 +129,117 @@ class Matching(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Breakdown(unittest.TestCase):
+    """RQ2 by severity and OWASP category (F4)."""
+
+    def setUp(self):
+        self.frows = [
+            {"platform": "lovable", "rank": 1, "tool": "combined", "severity": "High", "categories": "A01:2025;A05:2025"},
+            {"platform": "lovable", "rank": 1, "tool": "combined", "severity": "Medium", "categories": "A05:2025"},
+            {"platform": "lovable", "rank": 2, "tool": "combined", "severity": "High", "categories": config.OWASP_UNMAPPED},
+        ]
+        self.rrows = [{"platform": "lovable", "rank": 1, "kloc": 2.0}, {"platform": "lovable", "rank": 2, "kloc": 1.0}]
+
+    def test_counts_include_zeros_and_all_categories(self):
+        b = analyse.breakdown_counts(self.frows, self.rrows)
+        get = {(r["rank"], r["tool"], r["dimension"], r["level"]): r["findings"] for r in b}
+        self.assertEqual(get[(1, "combined", "category", "A05:2025")], 2)   # counted in each category
+        self.assertEqual(get[(1, "combined", "category", "A01:2025")], 1)
+        self.assertEqual(get[(2, "combined", "category", "A05:2025")], 0)   # zero row exists
+        self.assertEqual(get[(1, "combined", "severity", "High")], 1)
+        self.assertEqual(get[(2, "gitlab", "severity", "High")], 0)
+        levels = len(analyse.SEVERITIES) + len(config.OWASP_2025) + 1
+        self.assertEqual(len(b), 2 * len(analyse.TOOLS) * levels)
+
+    def test_density_breakdown(self):
+        d = analyse.density_breakdown(analyse.breakdown_counts(self.frows, self.rrows), self.rrows)
+        high = next(r for r in d if r["platform"] == "lovable" and r["tool"] == "combined" and r["level"] == "High")
+        # repo 1: 1 / 2.0 = 0.5, repo 2: 1 / 1.0 = 1.0; pooled 2 / 3.0
+        self.assertEqual((high["findings"], high["median_per_kloc"], high["pooled_per_kloc"], high["repos_with"]),
+                         (2, 0.75, 0.6667, 2))
+        a05 = next(r for r in d if r["platform"] == "lovable" and r["tool"] == "combined" and r["level"] == "A05:2025")
+        self.assertEqual((a05["findings"], a05["median_per_kloc"], a05["repos_with"]), (2, 0.5, 1))
+
+
+class TypeOverlap(unittest.TestCase):
+    """F5 (2026-11-26): share of each tool's findings whose CWE / type the other tool also reports."""
+    def setUp(self):
+        u = config.OWASP_UNMAPPED
+        self.frows = [
+            {"platform": "lovable", "tool": "codeql", "cwes": "79", "categories": "A05:2025"},
+            {"platform": "lovable", "tool": "codeql", "cwes": "918", "categories": "A01:2025"},
+            {"platform": "lovable", "tool": "codeql", "cwes": "1004", "categories": u},
+            {"platform": "lovable", "tool": "gitlab", "cwes": "79;116", "categories": "A05:2025"},
+            {"platform": "lovable", "tool": "gitlab", "cwes": "338", "categories": "A04:2025"},
+            {"platform": "lovable", "tool": "gitlab", "cwes": "", "categories": u},
+            {"platform": "replit", "tool": "gitlab", "cwes": "918", "categories": "A01:2025"},   # other platform
+            {"platform": "lovable", "tool": "combined", "cwes": "918", "categories": "A01:2025"},  # ignored
+        ]
+
+    def test_per_platform(self):
+        get = {(r["platform"], r["tool"]): r for r in analyse.type_overlap(self.frows)}
+        cq, gl = get[("lovable", "codeql")], get[("lovable", "gitlab")]
+        # CodeQL: 79 shared; 918 only in Replit's GitLab findings; 1004 unmapped -> 1 of 3
+        self.assertEqual((cq["findings"], cq["findings_cwe_shared"], cq["findings_type_shared"]), (3, 1, 1))
+        self.assertEqual((cq["distinct_cwes"], cq["distinct_cwes_shared"]), (3, 1))
+        # GitLab: 79;116 shared; 338 not; no CWE not -> 1 of 3, one without CWE
+        self.assertEqual((gl["findings"], gl["findings_cwe_shared"], gl["findings_without_cwe"]), (3, 1, 1))
+        self.assertEqual(gl["share_cwe_shared"], 0.3333)
+
+    def test_type_uses_category_and_pooled_platforms(self):
+        frows = self.frows + [{"platform": "lovable", "tool": "gitlab", "cwes": "22", "categories": "A01:2025"}]
+        get = {(r["platform"], r["tool"]): r for r in analyse.type_overlap(frows)}
+        cq = get[("lovable", "codeql")]
+        self.assertEqual((cq["findings_cwe_shared"], cq["findings_type_shared"]), (1, 2))   # 918 shares A01
+        allcq = get[("all", "codeql")]
+        self.assertEqual(allcq["findings_cwe_shared"], 2)   # pooled: 918 is in Replit's GitLab findings
+        self.assertEqual(get[("replit", "codeql")]["share_cwe_shared"], "")   # no findings
+
+
+class CodeqlFlowKinds(unittest.TestCase):
+    """F5 (2026-11-26): CodeQL findings by query kind and codeFlows."""
+    def test_counts(self):
+        def res(rule, uri, flow):
+            r = {"ruleId": rule, "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]}
+            return {**r, "codeFlows": [{"threadFlows": []}]} if flow else r
+        sarif = {"runs": [{"tool": {"driver": {"rules": []}, "extensions": [{"rules": [
+            {"id": "js/xss", "properties": {"kind": "path-problem"}},
+            {"id": "js/url", "properties": {"kind": "problem"}}]}]},
+            "results": [res("js/xss", "src/a.ts", True), res("js/xss", "src/b.ts", False),
+                        res("js/url", "src/c.ts", False), res("js/xss", "test/a.ts", True)]}]}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for p in analyse.PLATFORMS:
+                (root / p / "1").mkdir(parents=True)
+            (root / "lovable" / "1" / "codeql-javascript-typescript.sarif").write_text(json.dumps(sarif))
+            got = {r["platform"]: r for r in analyse.codeql_flow_kinds(root)}
+        lov = got["lovable"]   # test/a.ts dropped as in owasp.findings
+        self.assertEqual((lov["findings"], lov["kind_path_problem"], lov["kind_problem"], lov["kind_other"],
+                          lov["with_codeflows"]), (3, 2, 1, 0, 1))
+        self.assertEqual((lov["share_path_problem"], lov["share_with_codeflows"]), (0.6667, 0.3333))
+        self.assertEqual(got["all"]["findings"], 3)
+        self.assertEqual(got["replit"]["share_path_problem"], "")
+
+
+class LocationShare(unittest.TestCase):
+    """F6 (2026-11-29): share of findings in server-side files, with the screening's backend rule."""
+    def test_counts_with_backend_rule(self):
+        paths = ["server/index.ts",                 # backend dir in the root
+                 "supabase/functions/send/index.ts",  # backend dir in the root
+                 "src/lib/db.server.ts",            # *.server.<ext> anywhere
+                 "src/App.tsx",                     # client
+                 "server/View.tsx",                 # .tsx is not in BACKEND_EXT
+                 "server/node_modules/x/a.js",      # SKIP_DIRS
+                 "web/server/index.ts"]             # backend dir not in the root
+        frows = [{"platform": "lovable", "tool": "combined", "path": p} for p in paths]
+        frows += [{"platform": "replit", "tool": "gitlab", "path": "api/a.py"}]
+        got = {(r["platform"], r["tool"]): r for r in analyse.location_share(frows)}
+        lov = got[("lovable", "combined")]
+        self.assertEqual((lov["findings"], lov["server_side"], lov["other"], lov["share_server_side"]),
+                         (7, 3, 4, 0.4286))
+        self.assertEqual(got[("replit", "gitlab")]["share_server_side"], 1.0)
+        self.assertEqual((got[("all", "combined")]["findings"], got[("all", "gitlab")]["server_side"]), (7, 1))
+        self.assertEqual(got[("boltnew", "codeql")]["share_server_side"], "")
+        self.assertEqual(len(got), (len(analyse.PLATFORMS) + 1) * len(analyse.TOOLS))

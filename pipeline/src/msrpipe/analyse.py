@@ -1,5 +1,10 @@
 """Step `analyse`: RQ1 (type, severity, OWASP category) and RQ2 (findings per KLOC), per tool.
 
+RQ2 is also broken down by severity and OWASP Top 10:2025 category (supervisor feedback F4,
+added 2026-11-25): repos_breakdown.csv (counts per repo and level) and rq2_density_breakdown.csv.
+Where the findings are located (server-side files or not, supervisor feedback F6, added 2026-11-29):
+location_share.csv, with the screening's backend rule (screen.backend_files).
+
 Rules decided 2026-11-02 (docs/beslutningslog.md):
   - CodeQL: security-extended is the main result; the default (code-scanning) suite is
     reported as a subset, by rule id ("codeql_default").
@@ -22,8 +27,8 @@ import subprocess
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import config
-from .owasp import findings
+from . import config, screen
+from .owasp import findings, in_test_dir
 
 PLATFORMS = ["lovable", "replit", "boltnew"]
 TOOLS = ["combined", "codeql", "codeql_default", "gitlab"]
@@ -207,6 +212,136 @@ def summarise(frows, rrows):
     return cat_rows, sev_rows, cwe_rows, dens_rows
 
 
+def breakdown_levels():
+    return {"severity": SEVERITIES, "category": [*config.OWASP_2025, config.OWASP_UNMAPPED]}
+
+
+def breakdown_counts(frows, rrows):
+    """RQ2 sub-categories (supervisor feedback F4, 2026-11-25): per repository, tool and level, the
+    number of findings per severity and per OWASP Top 10:2025 category. A finding counts in every
+    category it maps to, as in rq1_category. Every repository gets a row for every level (n = 0 if
+    none), so medians and quartiles include repositories without findings at that level."""
+    n = Counter()
+    for r in frows:
+        n[(r["platform"], r["rank"], r["tool"], "severity", r["severity"])] += 1
+        for c in r["categories"].split(";"):
+            n[(r["platform"], r["rank"], r["tool"], "category", c)] += 1
+    return [{"platform": repo["platform"], "rank": repo["rank"], "tool": t, "dimension": dim, "level": lv,
+             "findings": n[(repo["platform"], repo["rank"], t, dim, lv)]}
+            for repo in rrows for t in TOOLS for dim, levels in breakdown_levels().items() for lv in levels]
+
+
+def density_breakdown(brows, rrows):
+    """breakdown_counts -> per platform, tool and level: findings, pooled and median [Q1-Q3] per KLOC,
+    and the number of repositories with at least one finding at that level."""
+    kl = {(r["platform"], r["rank"]): r["kloc"] for r in rrows}
+    by = defaultdict(list)
+    for b in brows:
+        by[(b["platform"], b["tool"], b["dimension"], b["level"])].append(b)
+    out = []
+    for p in PLATFORMS:
+        total_kloc = sum(r["kloc"] for r in rrows if r["platform"] == p)
+        for t in TOOLS:
+            for dim, levels in breakdown_levels().items():
+                for lv in levels:
+                    rows = by[(p, t, dim, lv)]
+                    d = sorted(b["findings"] / kl[(p, b["rank"])] for b in rows if kl[(p, b["rank"])])
+                    q1, med, q3 = quartiles(d)
+                    total = sum(b["findings"] for b in rows)
+                    out.append({"platform": p, "tool": t, "dimension": dim, "level": lv, "findings": total,
+                                "pooled_per_kloc": round(total / total_kloc, 4) if total_kloc else "",
+                                "median_per_kloc": round(med, 4) if d else "", "q1": round(q1, 4) if d else "",
+                                "q3": round(q3, 4) if d else "",
+                                "repos_with": sum(b["findings"] > 0 for b in rows)})
+    return out
+
+
+def type_overlap(frows):
+    """Supervisor feedback F5 (2026-11-26): can the low Jaccard be explained by the two tools reporting
+    different types of weaknesses? Per platform (and all platforms pooled), for CodeQL (all suites, as in
+    the Jaccard) and GitLab SAST: how many of the tool's findings have at least one CWE that the other tool
+    reports somewhere on the same platform ("cwe"), and how many share a CWE or an OWASP category other than
+    OWASP_UNMAPPED ("type", the type criterion of MATCH_MAIN). A finding outside these sets can never be
+    matched, whatever the line tolerance. Based on the CWEs the tools report, not on what they can detect."""
+    def cwes(r):
+        return {c for c in r["cwes"].split(";") if c}
+
+    def cats(r):
+        return {c for c in r["categories"].split(";") if c and c != config.OWASP_UNMAPPED}
+
+    other = {"codeql": "gitlab", "gitlab": "codeql"}
+    out = []
+    for p in [*PLATFORMS, "all"]:
+        rows = {t: [r for r in frows if r["tool"] == t and p in (r["platform"], "all")] for t in other}
+        cwe_set = {t: set().union(*map(cwes, rows[t])) for t in other}
+        cat_set = {t: set().union(*map(cats, rows[t])) for t in other}
+        for t, o in other.items():
+            n = len(rows[t])
+            n_cwe = sum(bool(cwes(r) & cwe_set[o]) for r in rows[t])
+            n_type = sum(bool(cwes(r) & cwe_set[o]) or bool(cats(r) & cat_set[o]) for r in rows[t])
+            out.append({"platform": p, "tool": t, "findings": n,
+                        "findings_without_cwe": sum(not cwes(r) for r in rows[t]),
+                        "distinct_cwes": len(cwe_set[t]), "distinct_cwes_shared": len(cwe_set[t] & cwe_set[o]),
+                        "findings_cwe_shared": n_cwe, "share_cwe_shared": round(n_cwe / n, 4) if n else "",
+                        "findings_type_shared": n_type, "share_type_shared": round(n_type / n, 4) if n else ""})
+    return out
+
+
+def codeql_flow_kinds(raw_root):
+    """F5 (2026-11-26): how many CodeQL findings come from data-flow queries? Per platform (and pooled),
+    the CodeQL findings (same filter as owasp.findings: TEST_DIRS dropped) by the query's declared kind
+    ("path-problem" = source-to-sink data-flow query, "problem" = no path) and by whether the result
+    carries a codeFlows path in the SARIF."""
+    n = Counter()
+    for p in PLATFORMS:
+        for repo in sorted((raw_root / p).iterdir()):
+            for sarif in sorted(repo.glob("codeql-*.sarif")):
+                for run in json.loads(sarif.read_text()).get("runs", []):
+                    rules = {r["id"]: r for comp in [run["tool"]["driver"], *run["tool"].get("extensions", [])]
+                             for r in comp.get("rules", [])}
+                    for res in run.get("results", []):
+                        path = res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                        if in_test_dir(path):
+                            continue
+                        kind = rules.get(res["ruleId"], {}).get("properties", {}).get("kind", "unknown")
+                        flow = bool(res.get("codeFlows"))
+                        for key in (p, "all"):
+                            n[(key, "findings")] += 1
+                            n[(key, f"kind_{kind}")] += 1
+                            n[(key, "with_codeflows")] += flow
+    out = []
+    for p in [*PLATFORMS, "all"]:
+        tot = n[(p, "findings")]
+        out.append({"platform": p, "findings": tot,
+                    "kind_path_problem": n[(p, "kind_path-problem")], "kind_problem": n[(p, "kind_problem")],
+                    "kind_other": tot - n[(p, "kind_path-problem")] - n[(p, "kind_problem")],
+                    "with_codeflows": n[(p, "with_codeflows")],
+                    "share_path_problem": round(n[(p, "kind_path-problem")] / tot, 4) if tot else "",
+                    "share_with_codeflows": round(n[(p, "with_codeflows")] / tot, 4) if tot else ""})
+    return out
+
+
+def location_share(frows):
+    """Supervisor feedback F6 (2026-11-29): where in the code base are the findings located? Per platform
+    (and pooled) and tool, the number and share of findings in server-side files according to the
+    screening's deterministic backend rule (screen.backend_files: a file in one of BACKEND_DIRS in the
+    root, or named *.server.<ext> / *.functions.<ext>, with an extension in BACKEND_EXT, outside
+    SKIP_DIRS). Path-based, so an estimate: server-side code outside these places counts as "other"."""
+    n = Counter()
+    for r in frows:
+        server = bool(screen.backend_files([r["path"]]))
+        for key in (r["platform"], "all"):
+            n[(key, r["tool"], "findings")] += 1
+            n[(key, r["tool"], "server_side")] += server
+    out = []
+    for p in [*PLATFORMS, "all"]:
+        for t in TOOLS:
+            tot, srv = n[(p, t, "findings")], n[(p, t, "server_side")]
+            out.append({"platform": p, "tool": t, "findings": tot, "server_side": srv, "other": tot - srv,
+                        "share_server_side": round(srv / tot, 4) if tot else ""})
+    return out
+
+
 def nested(frows, rrows, n):
     """The rows of the first n repositories per platform, in screening order (lowest rank first)."""
     keep = set()
@@ -234,8 +369,17 @@ def run(args):
     write_csv(out / "rq1_severity.csv", sev_rows)
     write_csv(out / "rq1_cwe.csv", cwe_rows)
     write_csv(out / "rq2_density.csv", dens_rows)
+    brows = breakdown_counts(frows, rrows)
+    write_csv(out / "repos_breakdown.csv", brows)
+    write_csv(out / "rq2_density_breakdown.csv", density_breakdown(brows, rrows))
     nested_dens = summarise(*nested(frows, rrows, config.NESTED_N))[3]
     write_csv(out / f"rq2_density_n{config.NESTED_N}.csv", nested_dens)
+    overlap = type_overlap(frows)
+    write_csv(out / "type_overlap.csv", overlap)
+    flows = codeql_flow_kinds(raw_root)
+    write_csv(out / "codeql_flow_kinds.csv", flows)
+    loc = location_share(frows)
+    write_csv(out / "location_share.csv", loc)
     print(f"analyse: {len(default_ids)} default-suite rule ids, {len(frows)} finding rows, {len(rrows)} repos")
     for r in dens_rows:
         print(f"  {r['platform']:8} {r['tool']:14} {r['findings']:5} findings / {r['kloc']:7} KLOC: "
@@ -247,4 +391,16 @@ def run(args):
         if r["tool"] == "combined":
             print(f"  {r['platform']:8} first {r['repos']} repos: {r['findings']:5} findings, "
                   f"median {r['median_per_kloc']} [{r['q1']}-{r['q3']}] per KLOC")
+    for r in overlap:
+        print(f"  {r['platform']:8} {r['tool']:7} {r['findings']:5} findings: CWE shared with other tool "
+              f"{r['findings_cwe_shared']} ({r['share_cwe_shared']}), type shared {r['findings_type_shared']} "
+              f"({r['share_type_shared']}); distinct CWEs {r['distinct_cwes']}, shared {r['distinct_cwes_shared']}")
+    for r in flows:
+        print(f"  {r['platform']:8} CodeQL {r['findings']:5} findings: path-problem {r['kind_path_problem']} "
+              f"({r['share_path_problem']}), problem {r['kind_problem']}, other {r['kind_other']}, "
+              f"with codeFlows {r['with_codeflows']} ({r['share_with_codeflows']})")
+    for r in loc:
+        if r["tool"] != "codeql_default":
+            print(f"  {r['platform']:8} {r['tool']:8} {r['findings']:5} findings: server-side files "
+                  f"{r['server_side']} ({r['share_server_side']}), other {r['other']}")
     print(f"analyse: done -> {out}")

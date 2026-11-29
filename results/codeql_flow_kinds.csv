@@ -1,0 +1,5 @@
+platform,findings,kind_path_problem,kind_problem,kind_other,with_codeflows,share_path_problem,share_with_codeflows
+lovable,236,159,77,0,159,0.6737,0.6737
+replit,1590,1006,584,0,936,0.6327,0.5887
+boltnew,692,337,355,0,316,0.487,0.4566
+all,2518,1502,1016,0,1411,0.5965,0.5604
